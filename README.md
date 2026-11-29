@@ -10,7 +10,8 @@ simple volatility baselines at forecasting high-volatility weeks.
 **Main finding:** under strict walk-forward evaluation (2023–2025, multiple seeds,
 block-bootstrap intervals), **topological features did not detectably improve stress
 forecasts beyond current volatility**, and no learned model reliably beat a simple
-5-day volatility rule. The sections below show how this was tested and why it is
+5-day volatility rule. Neither compressing the features nor switching to focal loss
+changed this. The sections below show how this was tested and why it is
 likely the case.
 
 ## Status
@@ -57,10 +58,11 @@ prices → log returns → 30-day windows ─┬─→ Z-scored point clouds →
 | Script | What it does |
 |---|---|
 | `models/tgnn.py` | `TopologicalGNN`: two-layer multi-head GAT (with correlation edge attention) + topology MLP, fused per day, then a GRU over 5 days |
+| `models/losses.py` | Focal loss + L1 penalty on the topology encoder, with stability and weighting checks |
 | `scripts/normalization.py` | Standardizes node features and topology using **training-window statistics only** |
 | `scripts/walk_forward.py` | Walk-forward folds (one per test year) with embargo gaps, per-fold thresholds and scalers |
 | `scripts/evaluation.py` | Volatility baselines and metrics (PR-AUC, ROC-AUC, precision, recall) |
-| `scripts/train.py` | Training loop with AdamW weight decay, early stopping, and train-vs-validation tracking |
+| `scripts/train.py` | Training loop with AdamW weight decay, early stopping, train-vs-validation tracking, and a choice of BCE or focal loss |
 | `scripts/run_walk_forward.py` | Runs the full GNN comparison across folds and seeds, with verdicts and an overfitting report |
 | `scripts/topo_value_test.py` | Logistic regression test of topology's value beyond volatility, with block-bootstrap intervals |
 
@@ -191,17 +193,34 @@ Some topology patterns were **stable across all three training periods** (same c
 
 These patterns are interpretable but did not translate into better test forecasts.
 
+### 4. Focal loss vs. class-weighted BCE (3 seeds)
+Focal loss (α = 0.75, γ = 2) with a light L1 penalty on the topology encoder (λ = 1e-5), against the
+class-weighted BCE used everywhere else. Each seed starts both losses from identical weights and batch order.
+
+| Loss (8 summary features) | Mean test PR-AUC | Seed range | ROC-AUC |
+|---|---|---|---|
+| Class-weighted BCE | 0.160 | 0.138 – 0.179 | 0.680 |
+| Focal + L1 | 0.157 | 0.154 – 0.161 | 0.687 |
+
+Focal loss changed mean PR-AUC by **−0.003** and helped in only 1 of 3 seeds: **no detectable difference**.
+Class imbalance is therefore not the bottleneck; the class-weighted BCE already handles it. The BCE numbers
+exactly reproduce the earlier run with the same seeds, confirming the experiments are reproducible.
+
+The suggested L1 strength of λ = 1e-4 was rejected: at the start of training it made up about half of the
+total loss (52% on this data), overpowering the prediction signal.
+
 ## Conclusions
 1. **No learned model reliably beat a simple 5-day volatility rule.** The best GNN (graph only, no topology)
    matched it within seed-to-seed noise.
 2. **Topological features did not detectably improve stress forecasts** beyond volatility. This holds in
    three independent tests: GNN with landscapes, GNN with summary statistics, and bootstrapped
-   logistic regression.
+   logistic regression, and it does not change with the training loss.
 3. **The 300-number landscape caused severe overfitting** with only 265–767 training samples per fold.
    Compressing it to 8 statistics fixed the overfitting but not the lack of signal.
 4. **Topology may carry weak general information** about market state (higher ROC-AUC), but it does not
    help pick out the stress weeks themselves (PR-AUC).
-5. **Results for individual folds vary strongly with the random seed** (e.g. 0.14 to 0.41 for the same model
+5. **Focal loss did not help**, so class imbalance is not what limits performance.
+6. **Results for individual folds vary strongly with the random seed** (e.g. 0.14 to 0.41 for the same model
    and fold), so single-run results should not be trusted.
 
 ### Why topology likely did not help
@@ -277,6 +296,9 @@ python scripts/build_topo_summary.py     # 8 topology statistics → data/topo_s
 
 # GNN comparison (several minutes per training run)
 python scripts/run_walk_forward.py --topo landscape summary --ablation --seeds 42 1 2
+
+# Focal loss vs. class-weighted BCE
+python scripts/run_walk_forward.py --topo summary --loss bce focal --seeds 42 1 2
 
 # Topology value test (under a minute)
 python scripts/topo_value_test.py
