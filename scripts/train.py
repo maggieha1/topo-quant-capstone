@@ -39,15 +39,34 @@ def safe_pr_auc(y: np.ndarray, p: np.ndarray) -> float:
     return float(average_precision_score(y, p)) if 0 < y.sum() < len(y) else float("nan")
 
 
+def make_losses(loss: str, pos_weight: float, focal_alpha: float = 0.75,
+                focal_gamma: float = 2.0, l1_lambda: float = 1e-5):
+    """
+    Returns (train_loss(logits, y, model), eval_loss(logits, y)).
+      "bce":   class-weighted BCE (pos_weight = negatives / positives in TRAIN)
+      "focal": focal loss + L1 on the topology encoder (models/losses.py). The eval loss is the
+               focal part only, so early stopping tracks prediction quality, not weight size.
+    """
+    if loss == "bce":
+        bce = nn.BCEWithLogitsLoss(pos_weight=torch.tensor(pos_weight))
+        return (lambda logits, y, model: bce(logits, y)), bce
+    if loss == "focal":
+        from losses import TopologicalRegimeLoss  # models/ must be on sys.path
+        crit = TopologicalRegimeLoss(alpha=focal_alpha, gamma=focal_gamma, l1_lambda=l1_lambda)
+        return crit, crit.focal_loss
+    raise ValueError(f"Unknown loss '{loss}' (use 'bce' or 'focal').")
+
+
 def train_model(model: nn.Module, train_loader, val_loader, pos_weight: float,
                 max_epochs: int = 60, lr: float = 1e-3, weight_decay: float = 1e-2,
                 patience: int = 10, grad_clip: float = 1.0, log_every: int = 5,
-                verbose: bool = True) -> Tuple[List[Dict[str, float]], int]:
+                verbose: bool = True, loss: str = "bce", focal_alpha: float = 0.75,
+                focal_gamma: float = 2.0, l1_lambda: float = 1e-5) -> Tuple[List[Dict[str, float]], int]:
     """
-    Trains with class-weighted BCE (pos_weight = negatives / positives in TRAIN) and early stopping.
+    Trains with the chosen loss ("bce" or "focal") and early stopping on validation loss.
     Returns the per-epoch history and the best epoch; the model ends with the best epoch's weights.
     """
-    loss_fn = nn.BCEWithLogitsLoss(pos_weight=torch.tensor(pos_weight))
+    train_loss_fn, loss_fn = make_losses(loss, pos_weight, focal_alpha, focal_gamma, l1_lambda)
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
 
     history: List[Dict[str, float]] = []
@@ -57,7 +76,7 @@ def train_model(model: nn.Module, train_loader, val_loader, pos_weight: float,
         model.train()
         for graph_seq, y in train_loader:
             optimizer.zero_grad()
-            loss = loss_fn(model(graph_seq), y)
+            loss = train_loss_fn(model(graph_seq), y, model)
             loss.backward()
             nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
             optimizer.step()

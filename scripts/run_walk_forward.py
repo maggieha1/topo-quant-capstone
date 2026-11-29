@@ -10,6 +10,7 @@ Each TGNN variant is trained once per seed; results are averaged over seeds.
 Usage (from the project folder):
   python scripts/run_walk_forward.py --topo landscape summary --ablation --seeds 42 1 2
   python scripts/run_walk_forward.py --topo summary --ablation --seeds 42 1 2
+  python scripts/run_walk_forward.py --topo summary --loss bce focal --seeds 42 1 2
   python scripts/run_walk_forward.py --quick            # 3 epochs, one seed: checks everything runs
 """
 import argparse
@@ -53,6 +54,11 @@ def main() -> None:
     parser.add_argument("--weight-decay", type=float, default=1e-2)
     parser.add_argument("--hidden-dim", type=int, default=32, help="model width; must be divisible by 4 (try 16)")
     parser.add_argument("--dropout", type=float, default=0.2)
+    parser.add_argument("--loss", nargs="+", default=["bce"], choices=["bce", "focal"],
+                        help="training loss(es); give both to compare them on the same folds and seeds")
+    parser.add_argument("--focal-alpha", type=float, default=0.75)
+    parser.add_argument("--focal-gamma", type=float, default=2.0)
+    parser.add_argument("--l1-lambda", type=float, default=1e-5, help="L1 strength on the topology encoder (focal only)")
     parser.add_argument("--verbose", action="store_true", help="print the per-epoch training log")
     parser.add_argument("--quick", action="store_true", help="3 epochs per model, first seed only (smoke test)")
     args = parser.parse_args()
@@ -69,9 +75,14 @@ def main() -> None:
                                seq_len=SEQ_LEN, horizon=HORIZON)
     rows = pd.read_csv(DATA_PATH, index_col=0, parse_dates=True).index
     folds = walk_forward_folds(probe.sample_dates, args.years, gap, val_size=args.val_size)
-    n_trainings = len(folds) * len(args.seeds) * (len(args.topo) + int(args.ablation))
+    n_variants = (len(args.topo) + int(args.ablation)) * len(args.loss)
+    n_trainings = len(folds) * len(args.seeds) * n_variants
     print(f"Walk-forward: {len(folds)} folds x {len(args.seeds)} seeds x "
-          f"{len(args.topo) + int(args.ablation)} TGNN variants = {n_trainings} trainings")
+          f"{n_variants} TGNN variants = {n_trainings} trainings")
+
+    def model_name(kind: str, loss: str) -> str:
+        # Keep the old names when only BCE is used, so earlier results stay comparable
+        return f"tgnn_{kind}" if args.loss == ["bce"] else f"tgnn_{kind}_{loss}"
 
     results, overfit = [], []
     start = time.time()
@@ -106,29 +117,32 @@ def main() -> None:
 
         # --- TGNN variants x seeds ---
         for kind, fd in fds.items():
-            name = f"tgnn_{kind}"
             topo_dim = fd.base.topo_features.shape[1]
-            for seed in args.seeds:
-                torch.manual_seed(seed)
-                fd.train_loader.generator.manual_seed(seed)  # shuffle order also depends on the seed
-                model = TopologicalGNN(topo_in_dim=topo_dim, hidden_dim=args.hidden_dim,
-                                       topo_embed_dim=args.hidden_dim, dropout=args.dropout)
-                history, best_epoch = train_model(
-                    model, fd.train_loader, fd.val_loader, pos_weight=(1 - train_rate) / train_rate,
-                    max_epochs=args.epochs, lr=args.lr, weight_decay=args.weight_decay,
-                    patience=args.patience, verbose=args.verbose,
-                )
-                p_tr, _ = predict(model, fd.train_loader)
-                p_va, y_va = predict(model, fd.val_loader)
-                p_te, y_te = predict(model, fd.test_loader)
-                thr = pick_threshold(y_va, p_va, p_tr, train_rate)
-                rep = classification_report(y_te, p_te, thr)
-                results.append({"fold": fold.name, "model": name, "seed": seed, **rep})
-                of = overfitting_summary(history, best_epoch)
-                overfit.append({"fold": fold.name, "model": name, "seed": seed, **of})
-                print(f"  {name:15s} seed {seed:3d} | {count_params(model):6,} params | best epoch {best_epoch:2d} | "
-                      f"train PR-AUC {of['train_pr_auc']:.3f} | val PR-AUC {of['val_pr_auc']:.3f} | "
-                      f"TEST PR-AUC {rep['pr_auc']:.3f}")
+            for loss in args.loss:
+                name = model_name(kind, loss)
+                for seed in args.seeds:
+                    # Same seed -> same starting weights and shuffle order for BCE and focal: a fair comparison
+                    torch.manual_seed(seed)
+                    fd.train_loader.generator.manual_seed(seed)
+                    model = TopologicalGNN(topo_in_dim=topo_dim, hidden_dim=args.hidden_dim,
+                                           topo_embed_dim=args.hidden_dim, dropout=args.dropout)
+                    history, best_epoch = train_model(
+                        model, fd.train_loader, fd.val_loader, pos_weight=(1 - train_rate) / train_rate,
+                        max_epochs=args.epochs, lr=args.lr, weight_decay=args.weight_decay,
+                        patience=args.patience, verbose=args.verbose, loss=loss,
+                        focal_alpha=args.focal_alpha, focal_gamma=args.focal_gamma, l1_lambda=args.l1_lambda,
+                    )
+                    p_tr, _ = predict(model, fd.train_loader)
+                    p_va, y_va = predict(model, fd.val_loader)
+                    p_te, y_te = predict(model, fd.test_loader)
+                    thr = pick_threshold(y_va, p_va, p_tr, train_rate)
+                    rep = classification_report(y_te, p_te, thr)
+                    results.append({"fold": fold.name, "model": name, "seed": seed, **rep})
+                    of = overfitting_summary(history, best_epoch)
+                    overfit.append({"fold": fold.name, "model": name, "seed": seed, **of})
+                    print(f"  {name:21s} seed {seed:3d} | {count_params(model):6,} params | best epoch {best_epoch:2d} | "
+                          f"train PR-AUC {of['train_pr_auc']:.3f} | val PR-AUC {of['val_pr_auc']:.3f} | "
+                          f"TEST PR-AUC {rep['pr_auc']:.3f}")
 
     res = pd.DataFrame(results)
     ovf = pd.DataFrame(overfit)
@@ -183,13 +197,21 @@ def main() -> None:
         verdict = "BEATS" if diff > 0 and wins == len(scores) else ("ties / mixed vs." if wins > 0 else "does NOT beat")
         print(f"Verdict: {m} {verdict} the best baseline ({best_base}, {best_base_score:.3f}): "
               f"mean {scores.mean():.3f} ({diff:+.3f}); above it in {wins} of {len(scores)} seeds.")
-    if "tgnn_no_topo" in seed_means:
-        nt = seed_means["tgnn_no_topo"]
+    def paired_effect(label: str, better: str, worse: str) -> None:
+        """Seed-by-seed difference: same seed means same starting weights, so the pairing is fair."""
+        if better in seed_means and worse in seed_means:
+            delta = seed_means[better] - seed_means[worse].reindex(seed_means[better].index)
+            print(f"{label}: {delta.mean():+.3f} mean PR-AUC; helps in {int((delta > 0).sum())} of {len(delta)} seeds.")
+
+    for loss in args.loss:
+        suffix = "" if args.loss == ["bce"] else f" [{loss}]"
         for kind in args.topo:
-            m = f"tgnn_{kind}"
-            delta = seed_means[m] - nt.reindex(seed_means[m].index)
-            print(f"Topology effect ({kind} vs. no topology): {delta.mean():+.3f} mean PR-AUC; "
-                  f"helps in {int((delta > 0).sum())} of {len(delta)} seeds.")
+            paired_effect(f"Topology effect ({kind} vs. no topology){suffix}",
+                          model_name(kind, loss), model_name("no_topo", loss))
+    if set(args.loss) == {"bce", "focal"}:
+        kinds = args.topo + (["no_topo"] if args.ablation else [])
+        for kind in kinds:
+            paired_effect(f"Loss effect (focal vs. BCE, {kind})", model_name(kind, "focal"), model_name(kind, "bce"))
     if args.quick:
         print("\nNOTE: this was a --quick run (3 epochs, 1 seed). Use it only to check the code runs.")
     print("\nSaved: results/walk_forward_results.csv, results/summary_by_model.csv, results/overfitting_report.csv")
