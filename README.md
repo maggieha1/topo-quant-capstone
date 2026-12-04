@@ -4,21 +4,31 @@ Can the *shape* of market behaviour help forecast market stress?
 
 This project builds a full pipeline that turns daily stock returns into **topological
 features** (persistent homology) and **dynamic correlation graphs**, feeds them to a
-**spatial-temporal graph neural network** (GAT + GRU), and tests whether that beats
-simple volatility baselines at forecasting high-volatility weeks.
+**spatial-temporal graph neural network** (GAT + GRU), tests whether that beats simple
+volatility baselines at forecasting high-volatility weeks, and then tests whether any of
+it improves **portfolios** in leak-free backtests.
 
-**Main finding:** under strict walk-forward evaluation (2023–2025, multiple seeds,
-block-bootstrap intervals), **topological features did not detectably improve stress
-forecasts beyond current volatility**, and no learned model reliably beat a simple
-5-day volatility rule. Neither compressing the features nor switching to focal loss
-changed this. The sections below show how this was tested and why it is
-likely the case.
+**Main findings**
+- **Forecasting:** under strict walk-forward evaluation (2023–2025, multiple seeds,
+  block-bootstrap intervals), **topological features did not detectably improve stress
+  forecasts beyond current volatility**, and no learned model reliably beat a simple
+  5-day volatility rule. Neither compressing the features nor switching to focal loss
+  changed this.
+- **Portfolios:** across two periods and five rebalancing schedules, **no strategy reliably
+  beat equal weight or buy-and-hold.** Perfect stress forecasts would have added about
+  +0.25 Sharpe, but no real signal captured that value consistently. Two strategies that
+  looked like clear winners in one test **reversed** in an out-of-period check. The most
+  durable effect was modest: a simple, adaptive volatility alarm **reduced drawdowns in
+  9 of 10 tests**, at a return cost in some periods, behaving like insurance rather than
+  extra return.
+
+The sections below show how this was tested and why it is likely the case.
 
 ## Status
 - ✅ **Phase 1: Topological feature pipeline**
 - ✅ **Phase 2: Graph dataset & data loaders**
 - ✅ **Phase 3a: Model, walk-forward evaluation, baselines & topology tests**
-- ⏳ Phase 3b: Portfolio optimization & backtest (cvxpy)
+- ✅ **Phase 3b: Portfolio optimization (cvxpy), backtests & robustness checks**
 
 ## Pipeline Overview
 
@@ -65,6 +75,15 @@ prices → log returns → 30-day windows ─┬─→ Z-scored point clouds →
 | `scripts/train.py` | Training loop with AdamW weight decay, early stopping, train-vs-validation tracking, and a choice of BCE or focal loss |
 | `scripts/run_walk_forward.py` | Runs the full GNN comparison across folds and seeds, with verdicts and an overfitting report |
 | `scripts/topo_value_test.py` | Logistic regression test of topology's value beyond volatility, with block-bootstrap intervals |
+
+### Phase 3b: Portfolios
+| Script | What it does |
+|---|---|
+| `scripts/backtest.py` | Leak-free backtest engine: weekly rebalancing, price drift, transaction costs, cash, metrics, and five self-checks (including no look-ahead) |
+| `scripts/strategies.py` | Equal weight, buy-and-hold, inverse volatility, minimum variance (cvxpy), graph centrality, HRP, and alarm overlays |
+| `scripts/make_predictions.py` | Out-of-sample stress forecasts for 2023–2025 from walk-forward models, with equal alarm budgets |
+| `scripts/run_backtests.py` | Runs every strategy, compares them with equal weight, and checks robustness across rebalancing schedules |
+| `scripts/plot_results.py` | Final figures: equity curves and the two-period robustness chart |
 
 **Universe:** AAPL, MSFT (tech) · JPM, GS (financials) · XOM, CVX (energy) ·
 UNH, JNJ (healthcare) · PG, WMT (consumer staples)
@@ -209,6 +228,92 @@ exactly reproduce the earlier run with the same seeds, confirming the experiment
 The suggested L1 strength of λ = 1e-4 was rejected: at the start of training it made up about half of the
 total loss (52% on this data), overpowering the prediction signal.
 
+## Portfolio Backtests (Phase 3b)
+
+### Setup
+- **Period:** 2023–2025 (the walk-forward test years, so model forecasts are out of sample), plus an
+  out-of-period check on Sep 2021 – Dec 2022.
+- **Rules:** a decision at the close of day *t* sees data up to *t* only and earns returns from *t*+1;
+  weights drift with prices between weekly rebalances; 10 bps per unit of turnover; long-only; cash
+  earns 4.5% a year (2% for 2021–2022).
+- **Self-checks** run before every backtest: equal weight matches the plain daily average, buy-and-hold
+  matches each stock's own growth, cash earns exactly the cash rate, costs lower returns, and no
+  decision ever sees the day it is applied.
+- **Robustness:** every strategy is rerun with the weekly schedule shifted by 0–4 days. A result that
+  holds on only some schedules depends on timing luck.
+
+### Strategies
+| Family | Strategy | Idea |
+|---|---|---|
+| Baselines | Equal weight, buy-and-hold | 1/N, rebalanced weekly or never |
+| Risk-based | Inverse volatility, minimum variance (cvxpy, Ledoit–Wolf, 25% cap) | Lower predicted risk |
+| Graph-aware | Graph centrality, Hierarchical Risk Parity | Less weight on tightly connected stocks; risk spread across correlation clusters |
+| Stress forecasts | Vol rule, logistic, GNN, GNN + topology | 50% in cash when an out-of-sample forecast alarms (equal alarm budgets) |
+| Rolling alarms | Volatility alarm, topology (longest H1 loop) alarm | **Identical** rule (above the 85th percentile of the past 2 years); only the input differs |
+| Ceiling | Perfect foresight | Uses the true stress labels: not tradable, shows the most a perfect forecast could add |
+
+### Results, 2023–2025 (one schedule)
+| Strategy | Yearly growth | Volatility | Sharpe | Max drawdown | Turnover / yr |
+|---|---|---|---|---|---|
+| Equal weight | 18.0% | 12.3% | 1.05 | −14.3% | 1.40 |
+| Buy and hold | 19.7% | 12.8% | 1.12 | −17.2% | 0.34 |
+| Inverse volatility | 15.3% | 11.7% | 0.90 | −14.2% | 2.40 |
+| Minimum variance | 9.1% | 10.9% | 0.44 | −12.4% | 4.02 |
+| Graph centrality | 13.3% | 12.6% | 0.70 | −19.1% | 5.05 |
+| Hierarchical risk parity | 11.9% | 11.4% | 0.66 | −13.1% | 6.44 |
+| GNN forecast alarm | 15.0% | 11.8% | 0.87 | −16.0% | 4.88 |
+| GNN + topology forecast alarm | 16.4% | 11.8% | 0.97 | −16.0% | 3.94 |
+| Volatility alarm (rolling) | 18.7% | 10.8% | 1.23 | −7.7% | 3.90 |
+| Topology alarm (H1 loop) | 16.3% | 12.0% | 0.95 | −16.0% | 5.22 |
+| Perfect foresight (not tradable) | 18.4% | 10.2% | 1.28 | −8.8% | 3.59 |
+
+![Equity curves 2023-2025](results/equity_curves.png)
+
+### Robustness: two periods × five rebalancing schedules
+Gain over equal weight, averaged over the five schedules (count = schedules where it helped):
+
+| Strategy | Sharpe 2023–25 | Sharpe 2021–22 | Drawdown 2023–25 | Drawdown 2021–22 |
+|---|---|---|---|---|
+| Perfect foresight (not tradable) | **+0.25 (5/5)** | n/a | **+5.3 pts (5/5)** | n/a |
+| Volatility alarm (rolling) | +0.13 (5/5) | −0.16 (1/5) | +5.2 pts (5/5) | +2.0 pts (4/5) |
+| Buy and hold | +0.07 (5/5) | +0.12 (5/5) | −3.0 pts (0/5) | +0.5 pts (5/5) |
+| Logistic forecast alarm | +0.04 (4/5) | n/a | +0.2 pts (3/5) | n/a |
+| Vol-rule forecast alarm | +0.00 (2/5) | n/a | +1.3 pts (3/5) | n/a |
+| GNN + topology forecast alarm | −0.03 (1/5) | n/a | −0.9 pts (0/5) | n/a |
+| Topology alarm (H1 loop) | −0.12 (0/5) | +0.14 (4/5) | −1.4 pts (0/5) | +1.5 pts (5/5) |
+| GNN forecast alarm | −0.14 (0/5) | n/a | −1.1 pts (0/5) | n/a |
+| Inverse volatility | −0.16 (0/5) | −0.06 (0/5) | −0.1 pts (2/5) | −0.7 pts (0/5) |
+| Hierarchical risk parity | −0.35 (0/5) | −0.12 (0/5) | +0.9 pts (5/5) | −1.2 pts (0/5) |
+| Graph centrality | −0.39 (0/5) | +0.07 (5/5) | −5.6 pts (0/5) | +2.1 pts (5/5) |
+| Minimum variance | −0.61 (0/5) | −0.23 (0/5) | +1.8 pts (5/5) | −0.9 pts (0/5) |
+
+(Model forecasts exist only for 2023–2025, so forecast-based alarms have no 2021–2022 result.)
+
+![Robustness across periods and schedules](results/robustness_two_periods.png)
+
+### What the backtests show
+1. **A striking result disappeared under a simple check.** On the original schedule the vol-rule forecast
+   alarm raised Sharpe by +0.17 and cut the drawdown from −14.3% to −8.8%. Shifting the trading day by
+   1–3 days erased the gain (average +0.00, helped on 2 of 5 schedules): it was timing luck around April 2025.
+2. **Rankings flip between periods.** The rolling volatility alarm was robust in 2023–2025 (5/5) but lowered
+   Sharpe in 2021–2022 (1/5); the topology alarm and graph centrality did the opposite. When a strategy's
+   ranking reverses between periods, its success mostly reflects which few events occurred.
+3. **Perfect stress forecasts would help, robustly** (+0.25 Sharpe, +5.3 drawdown points, 5/5), so the idea of
+   de-risking before stress weeks is sound. The bottleneck is the forecast: the GNN alarms hurt on almost
+   every schedule (too many false alarms in 2023, missed April 2025).
+4. **Adaptive thresholds mattered more than model sophistication.** The volatility alarm with a rolling,
+   two-year threshold reduced drawdowns in 9 of 10 tests; the same input with a fixed training-period
+   threshold was fragile. Its cost is return in some periods: insurance, not extra return.
+5. **Same rule, different input:** the topology alarm and the volatility alarm use identical logic. In
+   2023–2025 the topology version hurt on every schedule while the volatility version helped, which agrees
+   with the forecasting result that the useful information sits in volatility, not topology.
+6. **"Uncorrelated" is not "safe."** Graph centrality gave UNH the largest weight (15.5%) because UNH was
+   often isolated in the correlation graph, but it was isolated because of its own bad news, and it was
+   one of the worst stocks of 2025.
+7. **Risk-based portfolios lost Sharpe in both periods.** Minimum variance and HRP lowered drawdowns in
+   2023–2025 but not in 2021–2022, and all three tilted toward the same defensive stocks (JNJ, PG, WMT). Buy-and-hold was the only strategy to beat
+   weekly equal weight on Sharpe in all 10 tests, and it trades the least.
+
 ## Conclusions
 1. **No learned model reliably beat a simple 5-day volatility rule.** The best GNN (graph only, no topology)
    matched it within seed-to-seed noise.
@@ -222,6 +327,17 @@ total loss (52% on this data), overpowering the prediction signal.
 5. **Focal loss did not help**, so class imbalance is not what limits performance.
 6. **Results for individual folds vary strongly with the random seed** (e.g. 0.14 to 0.41 for the same model
    and fold), so single-run results should not be trusted.
+7. **In portfolios, nothing reliably beat equal weight or buy-and-hold** across two periods and five
+   rebalancing schedules. Perfect stress foresight would add about +0.25 Sharpe; no real signal captured it.
+8. **Robustness checks change conclusions.** Two apparent winners (the vol-rule forecast alarm and the rolling
+   volatility alarm) did not survive schedule shifts or an out-of-period test on Sharpe. The durable,
+   modest effect is drawdown reduction from an adaptive volatility alarm (9 of 10 tests), at a cost in return.
+
+### What I would say in one sentence
+A carefully tested topological graph neural network did not beat simple volatility rules at forecasting
+stress or at building portfolios. The value of the project is in the evaluation: walk-forward splits,
+embargoes, seeds, bootstrap intervals, an oracle ceiling, and robustness checks that overturned results
+which looked convincing at first.
 
 ### Why topology likely did not help
 Each window is Z-scored per stock (Phase 1, Day 4) so that volatile stocks do not dominate the geometry.
@@ -259,21 +375,25 @@ independent stress episodes. These are hypotheses for future testing.
 - The 2024 test year contains only 4 stress samples.
 - Validation periods can differ sharply from training (e.g. 61.9% stress in the 2022 validation block),
   which distorts early stopping and alarm thresholds.
-- Hyperparameters (window size, correlation threshold, model size) were not tuned.
+- Hyperparameters (window size, correlation threshold, model size, alarm percentile, 50% exposure) were not
+  tuned. This was deliberate, to avoid fitting the backtest, but other settings could behave differently.
+- About a dozen portfolio strategies were compared, so a single strong result could partly be luck; the
+  schedule shifts and the second period are the guard against this.
+- Backtests ignore taxes, market impact and borrowing; cash earns a flat rate.
 
 ## Possible Next Steps
 - **Topology on non-Z-scored windows**, to test whether keeping the volatility level changes the result.
 - **A target topology should suit better**, such as a forward jump in average correlation (stocks suddenly moving together).
-- **A larger universe** (e.g. 50+ stocks) for richer graphs and point clouds.
-- **Phase 3b:** use the model and features in portfolio optimization and backtesting.
+- **A larger universe** (e.g. 50+ stocks) for richer graphs and point clouds, and longer history with more stress episodes.
+- **Volatility-targeting** (scaling exposure smoothly with recent volatility) as a continuous version of the alarm.
 
 ## Project Structure
 ```
 topo-quant-capstone/
 ├── data/        # generated data (not tracked; rebuilt by scripts)
-├── models/      # model definition (tgnn.py)
+├── models/      # model and loss definitions (tgnn.py, losses.py)
 ├── notebooks/   # exploratory analysis
-├── results/     # experiment outputs (CSV)
+├── results/     # experiment outputs (CSV) and figures (PNG)
 ├── scripts/     # pipeline, evaluation and experiment scripts
 └── requirements.txt
 ```
@@ -302,4 +422,10 @@ python scripts/run_walk_forward.py --topo summary --loss bce focal --seeds 42 1 
 
 # Topology value test (under a minute)
 python scripts/topo_value_test.py
+
+# Portfolios
+python scripts/make_predictions.py                                   # out-of-sample forecasts (~25 min)
+python scripts/run_backtests.py --offsets 0 1 2 3 4 --cash-rate 0.045
+python scripts/run_backtests.py --start 2021-09-01 --end 2022-12-31 --offsets 0 1 2 3 4 --cash-rate 0.02
+python scripts/plot_results.py                                       # final figures (~1 min)
 ```
