@@ -39,12 +39,16 @@ class BacktestResult:
 
 
 def run_backtest(log_returns: pd.DataFrame, strategy: Strategy, name: str, start: str, end: str = None,
-                 rebalance_every: int = 5, cost_bps: float = 10.0, cash_rate: float = 0.0) -> BacktestResult:
+                 rebalance_every: int = 5, cost_bps: float = 10.0, cash_rate: float = 0.0,
+                 offset: int = 0) -> BacktestResult:
     """
     log_returns: daily log returns (rows = trading days, columns = assets), as in sp500_log_returns.csv.
     start/end:   first and last day whose returns are earned. The first decision uses data up to the
                  trading day BEFORE `start`.
     cash_rate:   annual return on uninvested cash (0 = cash earns nothing).
+    offset:      shifts the rebalancing schedule by this many days (0 .. rebalance_every-1), to test
+                 whether results depend on which weekday the strategy happens to trade.
+                 The portfolio is always invested from the first day.
     """
     simple = np.expm1(log_returns)                       # log -> simple returns, needed to combine assets
     dates = log_returns.index
@@ -61,7 +65,7 @@ def run_backtest(log_returns: pd.DataFrame, strategy: Strategy, name: str, start
 
     for i in range(i_start, i_end + 1):
         turnover = cost = 0.0
-        if (i - i_start) % rebalance_every == 0:
+        if i == i_start or (i - i_start - offset) % rebalance_every == 0:
             past = log_returns.iloc[:i]                   # rows up to day i-1 (the decision day) only
             target = np.asarray(strategy(past, w.copy()), dtype=np.float64)
             if target.shape != (n_assets,) or not np.all(np.isfinite(target)):
