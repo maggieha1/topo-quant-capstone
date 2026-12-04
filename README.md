@@ -75,6 +75,8 @@ prices → log returns → 30-day windows ─┬─→ Z-scored point clouds →
 | `scripts/train.py` | Training loop with AdamW weight decay, early stopping, train-vs-validation tracking, and a choice of BCE or focal loss |
 | `scripts/run_walk_forward.py` | Runs the full GNN comparison across folds and seeds, with verdicts and an overfitting report |
 | `scripts/topo_value_test.py` | Logistic regression test of topology's value beyond volatility, with block-bootstrap intervals |
+| `scripts/build_topo_variants.py` | Topology summary features on Z-scored, globally scaled and raw point clouds |
+| `scripts/topo_zscore_test.py` | Tests whether Z-scoring is why topology did not help |
 
 ### Phase 3b: Portfolios
 | Script | What it does |
@@ -332,6 +334,10 @@ Gain over equal weight, averaged over the five schedules (count = schedules wher
 8. **Robustness checks change conclusions.** Two apparent winners (the vol-rule forecast alarm and the rolling
    volatility alarm) did not survive schedule shifts or an out-of-period test on Sharpe. The durable,
    modest effect is drawdown reduction from an adaptive volatility alarm (9 of 10 tests), at a cost in return.
+9. **Z-scoring was not the reason topology failed.** Z-scored topology still tracks volatility through the
+   shape of co-movement (correlation up to −0.82), and keeping the volatility level did not detectably help.
+   Topology's information largely overlaps with volatility; any extra value is too small to detect with three
+   test years.
 
 ### What I would say in one sentence
 A carefully tested topological graph neural network did not beat simple volatility rules at forecasting
@@ -339,12 +345,47 @@ stress or at building portfolios. The value of the project is in the evaluation:
 embargoes, seeds, bootstrap intervals, an oracle ceiling, and robustness checks that overturned results
 which looked convincing at first.
 
-### Why topology likely did not help
-Each window is Z-scored per stock (Phase 1, Day 4) so that volatile stocks do not dominate the geometry.
-That makes the point cloud **scale-free**: it captures the *shape* of co-movement but discards the
-**volatility level**, which is the strongest predictor of forward volatility. Other plausible factors:
-30 points in 10 dimensions is a small, noisy point cloud, and the data contain only a handful of
-independent stress episodes. These are hypotheses for future testing.
+### Why topology did not help: testing the Z-scoring hypothesis
+**Hypothesis:** each window is Z-scored per stock so that volatile stocks do not dominate the geometry.
+That removes the **volatility level**, the strongest predictor of forward volatility, so perhaps the
+topology could not see what mattered.
+
+**Test** (`build_topo_variants.py`, `topo_zscore_test.py`): the 8 topology features were recomputed on
+three versions of every point cloud: **Z-scored** (original), **globally scaled** (the whole window divided
+by one number: keeps which stocks are more volatile, removes the overall level) and **raw** (keeps the
+level). The same walk-forward logistic regressions and block bootstrap were then run for each.
+
+**Finding 1: Z-scored topology was never blind to volatility.** Correlation of each feature with the
+window's basket volatility:
+
+| Feature | Z-scored | Global | Raw |
+|---|---|---|---|
+| `h0_mean_death` | **−0.82** | −0.76 | **+0.80** |
+| `h1_mean_birth` | −0.53 | −0.58 | +0.55 |
+| `h0_max_death` | +0.02 | +0.02 | +0.63 |
+| `h0_std_death` | +0.21 | +0.12 | +0.63 |
+
+When markets become volatile, stocks move together more, which squeezes the point cloud even after
+Z-scoring. Z-scoring removes volatility's *size* but not its *footprint on the shape*.
+
+**Finding 2: removing Z-scoring did not detectably help.**
+
+| Comparison (mean test PR-AUC) | Difference | 90% bootstrap interval |
+|---|---|---|
+| Raw vs. Z-scored topology (topology alone) | +0.033 | [−0.023, +0.105] |
+| Volatility + global topology vs. volatility only | +0.030 | [−0.035, +0.087] |
+| Volatility + raw topology vs. volatility only | +0.015 | [−0.074, +0.119] |
+| Volatility + Z-scored topology vs. volatility only | −0.021 | [−0.088, +0.047] |
+
+Every interval includes zero, so **the Z-scoring hypothesis is not supported** as the main reason
+topology failed. The point estimates do lean the same way (keeping the volatility scale helps slightly,
+positive in 67–85% of resamples), and volatility + global topology reached the highest ROC-AUC of any
+model (0.703), mostly from the 2025 fold. That is suggestive but not detectable.
+
+**Most likely explanation:** topology's information **largely overlaps with volatility**, and any extra
+value is **too small to detect** with this data. With three test years and about 47 stress samples, the
+90% intervals are roughly ±0.06–0.10 PR-AUC wide, so smaller real effects cannot be told apart from noise.
+Small 30-point clouds and few independent stress episodes add to this.
 
 ## Observations Along the Way
 - **Topology finds real events.** In the first window (ending 2021-02-17), the most topologically isolated
@@ -382,7 +423,8 @@ independent stress episodes. These are hypotheses for future testing.
 - Backtests ignore taxes, market impact and borrowing; cash earns a flat rate.
 
 ## Possible Next Steps
-- **Topology on non-Z-scored windows**, to test whether keeping the volatility level changes the result.
+- **More data for statistical power:** a longer history (e.g. from 2000, covering 2008 and 2020) and more
+  stocks, so that small effects like the faint gain from scale-preserving topology can be tested properly.
 - **A target topology should suit better**, such as a forward jump in average correlation (stocks suddenly moving together).
 - **A larger universe** (e.g. 50+ stocks) for richer graphs and point clouds, and longer history with more stress episodes.
 - **Volatility-targeting** (scaling exposure smoothly with recent volatility) as a continuous version of the alarm.
@@ -422,6 +464,10 @@ python scripts/run_walk_forward.py --topo summary --loss bce focal --seeds 42 1 
 
 # Topology value test (under a minute)
 python scripts/topo_value_test.py
+
+# Z-scoring hypothesis test (about two minutes)
+python scripts/build_topo_variants.py
+python scripts/topo_zscore_test.py
 
 # Portfolios
 python scripts/make_predictions.py                                   # out-of-sample forecasts (~25 min)
